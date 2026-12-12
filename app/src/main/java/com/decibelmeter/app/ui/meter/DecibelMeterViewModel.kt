@@ -67,6 +67,6 @@ class DecibelMeterViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
-        repository.release()
+        repository.stopMeasuring()
     }
 }

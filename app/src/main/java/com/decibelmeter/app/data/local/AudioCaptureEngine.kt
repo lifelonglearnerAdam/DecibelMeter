@@ -6,7 +6,10 @@ import android.media.MediaRecorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.log10
@@ -39,12 +42,13 @@ class AudioCaptureEngine @Inject constructor() {
         private const val REFERENCE_AMPLITUDE = 32768.0 // 16-bit PCM 最大振幅 (2^15)
     }
 
-    private var audioRecord: AudioRecord? = null
-    private var bufferSize: Int = 0
+    data class Window(val db: Float, val samples: Int, val rate: Int)
+
+    @Volatile private var audioRecord: AudioRecord? = null
     // 默认偏移量 90dB，将 dBFS (负值) 转换为近似 dB SPL (正值)
     // 例如: -40 dBFS + 90 = 50 dB (正常室内环境)
     // 用户可通过校准界面微调此偏移量
-    private var calibrationOffset: Float = 90f  // dB 校准偏移
+    @Volatile private var calibrationOffset: Float = 90f  // dB 校准偏移
 
     /**
      * 设置校准偏移量
@@ -62,78 +66,50 @@ class AudioCaptureEngine @Inject constructor() {
      *
      * 参考 Glyph-Decibel-Meter 的 Kotlin Flow 设计
      */
-    fun startCapturing(): Flow<Float> = flow {
+    fun startCapturing(): Flow<Float> = windows().map { it.db }
+
+    fun windows(): Flow<Window> = flow {
         val bufferSize = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT
         )
-        this@AudioCaptureEngine.bufferSize = bufferSize
-
-        if (bufferSize == AudioRecord.ERROR || bufferSize == AudioRecord.ERROR_BAD_VALUE) {
+        if (bufferSize <= 0) {
             throw IllegalStateException("无法获取有效的缓冲区大小")
         }
 
-        val audioRecord = withContext(Dispatchers.IO) {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize * BUFFER_SIZE_MULTIPLIER
-            )
-        }
-
-        this@AudioCaptureEngine.audioRecord = audioRecord
-
-        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-            throw IllegalStateException("AudioRecord 初始化失败")
-        }
-
-        val audioData = ShortArray(bufferSize)
-
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC, SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT,
+            bufferSize * BUFFER_SIZE_MULTIPLIER
+        )
         try {
-            audioRecord.startRecording()
-
-            while (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                val bytesRead = audioRecord.read(audioData, 0, bufferSize)
-
-                if (bytesRead > 0) {
-                    val rms = calculateRMS(audioData, bytesRead)
-                    var db = rmsToDb(rms)
-
-                    // 限制最小值，避免 -Infinity
-                    if (db.isInfinite() || db.isNaN()) {
-                        db = 0f
-                    }
-
-                    // 应用校准偏移
-                    db += calibrationOffset
-
-                    emit(db)
-                }
+            check(recorder.state == AudioRecord.STATE_INITIALIZED)
+            val audioData = ShortArray(bufferSize)
+            currentCoroutineContext().ensureActive()
+            synchronized(this@AudioCaptureEngine) {
+                check(audioRecord == null) { "A recording is already active" }
+                recorder.startRecording()
+                audioRecord = recorder
             }
-        } catch (e: Exception) {
-            // AudioRecord 被中断
-            throw e
+            while (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                currentCoroutineContext().ensureActive()
+                val samples = recorder.read(audioData, 0, audioData.size)
+                check(samples > 0) { "Audio read failed: $samples" }
+                val db = rmsToDb(calculateRMS(audioData, samples)) + calibrationOffset
+                emit(Window(db, samples, SAMPLE_RATE))
+            }
         } finally {
-            audioRecord.stop()
-            audioRecord.release()
-            this@AudioCaptureEngine.audioRecord = null
+            synchronized(this@AudioCaptureEngine) {
+                if (audioRecord === recorder) stopCapturing()
+                recorder.release()
+            }
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
-    /** 停止采集 */
+    /** Interrupt a blocking read. Only the collecting flow releases the recorder. */
+    @Synchronized
     fun stopCapturing() {
-        try {
-            audioRecord?.let {
-                if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    it.stop()
-                }
-                it.release()
-            }
-        } catch (_: Exception) {
-        } finally {
-            audioRecord = null
-        }
+        val recorder = audioRecord ?: return
+        audioRecord = null
+        runCatching { recorder.stop() }
     }
 
     /**
