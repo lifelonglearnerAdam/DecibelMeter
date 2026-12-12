@@ -7,10 +7,13 @@ package com.decibelmeter.app.domain.model
 data class DecibelLevel(
     val currentDb: Float = 0f,
     val maxDb: Float = 0f,
-    val minDb: Float = Float.MAX_VALUE,
+    val minDb: Float = 0f,
     val avgDb: Float = 0f,
     val sampleCount: Long = 0,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val equivalentDb: Float = 0f,
+    val elapsedMs: Long = 0,
+    val loudMs: Long = 0
 ) {
     /** 噪音等级分类 (参考 OSHA 和 WHO 噪音标准) */
     val noiseCategory: NoiseCategory

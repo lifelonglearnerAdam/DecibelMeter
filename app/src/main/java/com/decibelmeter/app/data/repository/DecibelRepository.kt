@@ -2,7 +2,7 @@ package com.decibelmeter.app.data.repository
 
 import com.decibelmeter.app.data.local.AudioCaptureEngine
 import com.decibelmeter.app.domain.model.DecibelLevel
-import com.decibelmeter.app.domain.model.NoiseCategory
+import com.decibelmeter.app.domain.model.SessionStats
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import javax.inject.Inject
@@ -31,13 +31,12 @@ class DecibelRepository @Inject constructor(
     val history: StateFlow<List<Float>> = _history.asStateFlow()
 
     private var captureJob: Job? = null
-    private var sumDb: Float = 0f
-    private var maxDb: Float = Float.MIN_VALUE
-    private var minDb: Float = Float.MAX_VALUE
-    private var count: Long = 0
-    private val historyBuffer = mutableListOf<Float>()
+    private var stats = SessionStats()
+    private val historyBuffer = ArrayDeque<Float>(100)
+    private var session = 0L
 
     /** 开始测量 */
+    @Synchronized
     fun startMeasuring() {
         if (_isMeasuring.value) return
 
@@ -45,57 +44,51 @@ class DecibelRepository @Inject constructor(
         resetStats()
         _isMeasuring.value = true
 
+        val current = ++session
+        val previous = captureJob
         captureJob = scope.launch {
             try {
-                audioCaptureEngine.startCapturing().collect { db ->
-                    // 更新统计数据
-                    sumDb += db
-                    maxDb = maxOf(maxDb, db)
-                    minDb = minOf(minDb, db)
-                    count++
-
-                    // 添加到历史缓冲区
-                    historyBuffer.add(db)
-                    if (historyBuffer.size > 100) {
-                        historyBuffer.removeAt(0)
+                previous?.join()
+                audioCaptureEngine.windows().collect { window ->
+                    synchronized(this@DecibelRepository) {
+                        if (session != current) return@collect
+                        if (historyBuffer.size == 100) historyBuffer.removeFirst()
+                        historyBuffer.addLast(window.db)
+                        _history.value = historyBuffer.toList()
+                        _currentLevel.value = stats.add(window.db, window.samples, window.rate)
                     }
-                    _history.value = historyBuffer.toList()
-
-                    // 发射更新
-                    _currentLevel.value = DecibelLevel(
-                        currentDb = db,
-                        maxDb = if (maxDb == Float.MIN_VALUE) db else maxDb,
-                        minDb = if (minDb == Float.MAX_VALUE) db else minDb,
-                        avgDb = if (count > 0) sumDb / count else db,
-                        sampleCount = count
-                    )
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
-                // 采集被中断
+                // The microphone may be unavailable. Leave the last result visible.
             } finally {
-                _isMeasuring.value = false
+                synchronized(this@DecibelRepository) {
+                    if (session == current) _isMeasuring.value = false
+                }
             }
         }
     }
 
     /** 停止测量 */
+    @Synchronized
     fun stopMeasuring() {
+        if (!_isMeasuring.value) return
+        session++
         captureJob?.cancel()
-        captureJob = null
         audioCaptureEngine.stopCapturing()
         _isMeasuring.value = false
     }
 
     /** 重置统计数据，保留历史 */
+    @Synchronized
     fun resetStats() {
-        sumDb = 0f
-        maxDb = Float.MIN_VALUE
-        minDb = Float.MAX_VALUE
-        count = 0
+        stats = SessionStats()
         _currentLevel.value = DecibelLevel()
     }
 
     /** 清除历史 */
+    @Synchronized
     fun clearHistory() {
         historyBuffer.clear()
         _history.value = emptyList()

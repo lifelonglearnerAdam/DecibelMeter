@@ -183,6 +183,26 @@ fun DecibelMeterScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        val level = uiState.decibelLevel
+        if (level.sampleCount > 0) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(if (uiState.isMeasuring) "本次测量" else "上次测量结果",
+                        fontWeight = FontWeight.SemiBold)
+                    Text("等效声级 Leq  ${FormatUtil.formatDb(level.equivalentDb)} dB",
+                        style = MaterialTheme.typography.titleLarge)
+                    Text("已采集 ${level.elapsedMs / 1000} 秒 · ≥ 80 dB 共 ${level.loudMs / 1000} 秒")
+                    LinearProgressIndicator(
+                        progress = { level.loudMs.toFloat() / level.elapsedMs.coerceAtLeast(1L) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Leq 按声能和采样时长计算。手机估测值，未经 A 计权。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
         // 历史波形图
         Card(
             modifier = Modifier.fillMaxWidth(),
